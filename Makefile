@@ -526,12 +526,14 @@ test-wasix-v8-intl: $(WASIX_EDGEJS_WASM) $(WASIX_V8_STATIC_DATA) build-napi-wasm
 
 # edgejs-owned tests (tests/js) that exercise behavior specific to the
 # V8-imports WASIX bridge — e.g. guest N-API finalizer dispatch, which only
-# exists when JS runs in host V8 and the node runtime runs in the guest. These
+# exists when JS runs in host V8 and the node runtime runs in the guest, or
+# the compile cache, which names its directory from a host V8 code cache. These
 # are self-contained (assert + non-zero exit) and run directly through the
 # WASIX runner, not the node-test harness.
 WASIX_V8_LANG_TESTS := \
   guest-finalizer-memory \
-  finalization-registry-fires
+  finalization-registry-fires \
+  compile-cache
 
 test-wasix-v8-lang: $(WASIX_EDGEJS_WASM) $(WASIX_V8_STATIC_DATA) build-napi-wasmer-cli
 	@test -x "$(WASIX_V8_RUNNER_BIN)" || { \

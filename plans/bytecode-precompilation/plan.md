@@ -319,5 +319,6 @@ Shipped 2026-06-11. Two independent wins:
 - The Node test harness lanes run with `EDGE_BYTECODE_CACHE=0` so
   write-on-first-run does not spray sidecars into `test/fixtures/`. Both lanes
   were verified green with the cache enabled too.
-- Node's `module.enableCompileCache()` stubs remain disabled; sidecars
-  supersede them.
+- Node's compile cache (`NODE_COMPILE_CACHE`, `module.enableCompileCache()`)
+  lives in `src/edge_compile_cache.{h,cc}`. While it is on, it takes the place
+  of sidecars for the files it covers.
