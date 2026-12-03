@@ -50,6 +50,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -678,22 +679,31 @@ bool ThrowInvalidPackageConfig(napi_env env,
   return false;
 }
 
+// Parsed package.json files by absolute path, for the whole process, as Node
+// keeps them (modules::BindingData::package_configs_): resolution reads the
+// same package.json for every module below it. Misses are not cached.
+std::mutex g_package_configs_mutex;
+std::unordered_map<std::string, SerializedPackageConfigData> g_package_configs;
+
 ParsePackageStatus ParseSerializedPackageConfig(const fs::path& package_json_path,
                                                 SerializedPackageConfigData* out) {
   if (out == nullptr) return ParsePackageStatus::kInvalid;
 
-  fs::path resolved_package_json_path = package_json_path;
+  const fs::path resolved_package_json_path = package_json_path.lexically_normal();
+  const bool cacheable = resolved_package_json_path.is_absolute();
+  const std::string cache_key = resolved_package_json_path.string();
+  if (cacheable) {
+    std::lock_guard<std::mutex> lock(g_package_configs_mutex);
+    auto cached = g_package_configs.find(cache_key);
+    if (cached != g_package_configs.end()) {
+      *out = cached->second;
+      return ParsePackageStatus::kParsed;
+    }
+  }
+
   std::error_code ec;
   if (!fs::is_regular_file(resolved_package_json_path, ec) || ec) {
-    const fs::path resolved = ResolveSymlinkComponents(package_json_path);
-    if (resolved == package_json_path.lexically_normal()) {
-      return ParsePackageStatus::kMissing;
-    }
-    resolved_package_json_path = resolved;
-    ec.clear();
-    if (!fs::is_regular_file(resolved_package_json_path, ec) || ec) {
-      return ParsePackageStatus::kMissing;
-    }
+    return ParsePackageStatus::kMissing;
   }
 
   std::ifstream in(resolved_package_json_path, std::ios::binary);
@@ -783,6 +793,10 @@ ParsePackageStatus ParseSerializedPackageConfig(const fs::path& package_json_pat
     }
   }
 
+  if (cacheable) {
+    std::lock_guard<std::mutex> lock(g_package_configs_mutex);
+    g_package_configs.emplace(cache_key, parsed);
+  }
   *out = std::move(parsed);
   return ParsePackageStatus::kParsed;
 }
