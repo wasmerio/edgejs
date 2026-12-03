@@ -89,3 +89,20 @@ package path when the parent module is under `react-dom`, and the generated
 `dist/server/renderers.mjs` import succeeds under Wasmer. The standalone server
 advances past this issue and reaches the next route-rendering failure captured
 in `013_lucide_react_chevrondown_export.md`.
+
+## Update: fallback removed from the hot paths (2026-12-03)
+
+Current Wasmer follows pnpm's relative directory symlinks itself. A C++ probe
+calling `std::filesystem::status` and `stat()` on
+`/app/node_modules/react/{,package.json,index.js}` through a `.pnpm` symlink
+succeeds on Wasmer 7.5 (WASIX v1) and on WASIX v2, from a `--volume`, a
+`wasmer.toml` `[fs]` mount and a packaged `.webc` alike.
+
+The fallback cost start-up time. It ran on every miss, and module resolution
+misses often: an `lstat` per path component. `FsInternalModuleStat` and
+`ParseSerializedPackageConfig` no longer run it. `internalModuleStat` makes one
+stat, as Node does. Parsed `package.json` files are cached by path for the
+process, as Node caches them (`modules::BindingData::package_configs_`). A
+Next.js 16 standalone server made 29,270 syscalls to its first reply; it now
+makes 9,931. The rarely hit fallbacks (`ReadTextFile`, `NormalizeResolvedPath`
+and the fs retry path) are unchanged.

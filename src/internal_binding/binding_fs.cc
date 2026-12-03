@@ -4226,15 +4226,10 @@ napi_value FsInternalModuleStat(napi_env env, napi_callback_info info) {
   std::string path;
   if (argc < 1 || !ValueToUtf8(env, argv[0], &path)) return Undefined(env);
 
+  // One stat, as in Node. Module resolution probes many paths that do not
+  // exist, so a miss must stay cheap.
   std::error_code ec;
-  auto status = std::filesystem::status(path, ec);
-  if (ec) {
-    const std::filesystem::path resolved = ResolveSymlinkComponentsForModuleResolution(path);
-    if (resolved != std::filesystem::path(path).lexically_normal()) {
-      ec.clear();
-      status = std::filesystem::status(resolved, ec);
-    }
-  }
+  const auto status = std::filesystem::status(path, ec);
   int32_t out_value = -1;
   if (!ec) {
     if (std::filesystem::is_directory(status)) out_value = 1;
