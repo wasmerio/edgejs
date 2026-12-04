@@ -5,6 +5,7 @@
 #include "edge_realm.h"
 #include "edge_builtin_bytecode.h"
 #include "edge_bytecode_cache.h"
+#include "edge_compile_cache.h"
 #include "edge_cares_wrap.h"
 #include "edge_crypto.h"
 #include "edge_env_loop.h"
@@ -2948,58 +2949,138 @@ static napi_value ModulesGetPackageTypeCallback(napi_env env, napi_callback_info
 }
 
 static napi_value ModulesEnableCompileCacheCallback(napi_env env, napi_callback_info info) {
-  size_t argc = 1;
-  napi_value argv[1] = {nullptr};
+  size_t argc = 2;
+  napi_value argv[2] = {nullptr, nullptr};
   if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok) {
-    napi_value undefined = nullptr;
-    napi_get_undefined(env, &undefined);
-    return undefined;
+    return UndefinedValue(env);
   }
+  napi_valuetype dir_type = napi_undefined;
+  if (argc < 1 || argv[0] == nullptr || napi_typeof(env, argv[0], &dir_type) != napi_ok ||
+      dir_type != napi_string) {
+    napi_throw_type_error(env, "ERR_INVALID_ARG_TYPE", "cacheDir should be a string");
+    return nullptr;
+  }
+  bool portable = false;
+  napi_valuetype portable_type = napi_undefined;
+  if (argc >= 2 && argv[1] != nullptr && napi_typeof(env, argv[1], &portable_type) == napi_ok &&
+      portable_type == napi_boolean) {
+    (void)napi_get_value_bool(env, argv[1], &portable);
+  }
+  const edge_compile_cache::EnableResult result =
+      edge_compile_cache::Enable(env, ValueToUtf8(env, argv[0]), portable);
+
   napi_value out = nullptr;
-  if (napi_create_array_with_length(env, 3, &out) != napi_ok || out == nullptr) {
-    napi_value undefined = nullptr;
-    napi_get_undefined(env, &undefined);
-    return undefined;
-  }
   napi_value status = nullptr;
-  // CompileCacheEnableStatus::DISABLED
-  napi_create_int32(env, 3, &status);
-  napi_set_element(env, out, 0, status);
-  napi_value empty = nullptr;
-  napi_create_string_utf8(env, "", NAPI_AUTO_LENGTH, &empty);
-  napi_set_element(env, out, 1, empty);
-  if (argc >= 1 && argv[0] != nullptr) {
-    napi_set_element(env, out, 2, argv[0]);
-  } else {
-    napi_set_element(env, out, 2, empty);
+  napi_value message = nullptr;
+  napi_value directory = nullptr;
+  if (napi_create_array_with_length(env, 3, &out) != napi_ok || out == nullptr ||
+      napi_create_int32(env, static_cast<int32_t>(result.status), &status) != napi_ok ||
+      napi_create_string_utf8(env, result.message.data(), result.message.size(), &message) != napi_ok ||
+      napi_create_string_utf8(env, result.directory.data(), result.directory.size(), &directory) != napi_ok) {
+    return UndefinedValue(env);
   }
+  napi_set_element(env, out, 0, status);
+  napi_set_element(env, out, 1, message);
+  napi_set_element(env, out, 2, directory);
   return out;
 }
 
 static napi_value ModulesGetCompileCacheDirCallback(napi_env env, napi_callback_info /*info*/) {
+  const std::string& dir = edge_compile_cache::Directory();
   napi_value out = nullptr;
-  if (napi_create_string_utf8(env, "", NAPI_AUTO_LENGTH, &out) != napi_ok || out == nullptr) {
-    napi_get_undefined(env, &out);
+  if (napi_create_string_utf8(env, dir.data(), dir.size(), &out) != napi_ok || out == nullptr) {
+    return UndefinedValue(env);
   }
   return out;
 }
 
+// Entries are written as soon as each module is compiled, so there is
+// nothing left to flush.
 static napi_value ModulesFlushCompileCacheCallback(napi_env env, napi_callback_info /*info*/) {
-  napi_value undefined = nullptr;
-  napi_get_undefined(env, &undefined);
-  return undefined;
+  edge_compile_cache::Debug("[compile cache] module.flushCompileCache() requested.\n");
+  edge_compile_cache::Debug("[compile cache] module.flushCompileCache() finished.\n");
+  return UndefinedValue(env);
 }
 
-static napi_value ModulesGetCompileCacheEntryCallback(napi_env env, napi_callback_info /*info*/) {
-  napi_value undefined = nullptr;
-  napi_get_undefined(env, &undefined);
-  return undefined;
+// getCompileCacheEntry(source, filename, type) for transpiled TypeScript:
+// undefined when the cache is off, otherwise { external, transpiled? }, where
+// `external` is handed back to saveCompileCacheEntry() after a miss.
+static napi_value ModulesGetCompileCacheEntryCallback(napi_env env, napi_callback_info info) {
+  size_t argc = 3;
+  napi_value argv[3] = {nullptr, nullptr, nullptr};
+  if (!edge_compile_cache::Enabled() ||
+      napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok || argc < 3) {
+    return UndefinedValue(env);
+  }
+  int32_t type = 0;
+  if (napi_get_value_int32(env, argv[2], &type) != napi_ok || type < 0 ||
+      type > static_cast<int32_t>(edge_compile_cache::CodeType::kTransformedTypeScriptWithSourceMaps)) {
+    return UndefinedValue(env);
+  }
+  auto* entry = new edge_compile_cache::Entry();
+  if (!entry->Open(ValueToUtf8(env, argv[1]),
+                   static_cast<edge_compile_cache::CodeType>(type),
+                   ValueToUtf8(env, argv[0]))) {
+    delete entry;
+    return UndefinedValue(env);
+  }
+  napi_value out = nullptr;
+  napi_value external = nullptr;
+  if (napi_create_object(env, &out) != napi_ok || out == nullptr) {
+    delete entry;
+    return UndefinedValue(env);
+  }
+  if (entry->hit()) {
+    edge_compile_cache::Debug("[compile cache] retrieving transpile cache for %s %s...",
+                              entry->type_name(),
+                              entry->source_name().c_str());
+    napi_value transpiled = nullptr;
+    if (napi_create_string_utf8(env,
+                                reinterpret_cast<const char*>(entry->payload()),
+                                entry->payload_size(),
+                                &transpiled) == napi_ok &&
+        transpiled != nullptr) {
+      edge_compile_cache::Debug("success\n");
+      edge_compile_cache::Debug("[compile cache] skip persisting %s %s because cache was the same\n",
+                                entry->type_name(),
+                                entry->source_name().c_str());
+      napi_set_named_property(env, out, "transpiled", transpiled);
+    } else {
+      edge_compile_cache::Debug("failed\n");
+    }
+  } else {
+    edge_compile_cache::Debug("[compile cache] no transpile cache for %s %s\n",
+                              entry->type_name(),
+                              entry->source_name().c_str());
+  }
+  if (napi_create_external(
+          env,
+          entry,
+          [](napi_env /*env*/, void* data, void* /*hint*/) {
+            delete static_cast<edge_compile_cache::Entry*>(data);
+          },
+          nullptr,
+          &external) != napi_ok ||
+      external == nullptr) {
+    delete entry;
+    return UndefinedValue(env);
+  }
+  napi_set_named_property(env, out, "external", external);
+  return out;
 }
 
-static napi_value ModulesSaveCompileCacheEntryCallback(napi_env env, napi_callback_info /*info*/) {
-  napi_value undefined = nullptr;
-  napi_get_undefined(env, &undefined);
-  return undefined;
+static napi_value ModulesSaveCompileCacheEntryCallback(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2] = {nullptr, nullptr};
+  void* data = nullptr;
+  if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok || argc < 2 ||
+      napi_get_value_external(env, argv[0], &data) != napi_ok || data == nullptr) {
+    return UndefinedValue(env);
+  }
+  const std::string transpiled = ValueToUtf8(env, argv[1]);
+  static_cast<edge_compile_cache::Entry*>(data)->Save(
+      reinterpret_cast<const uint8_t*>(transpiled.data()), transpiled.size());
+  return UndefinedValue(env);
 }
 
 static napi_value ModulesSetLazyPathHelpersCallback(napi_env env, napi_callback_info info) {
@@ -3897,55 +3978,83 @@ static napi_value ContextifyCompileFunctionForCJSLoaderCallback(napi_env env, na
   napi_value host_defined_option_id = GetPerIsolateSymbolByName(env, "vm_dynamic_import_default_internal");
   if (host_defined_option_id == nullptr) host_defined_option_id = undefined;
 
-  // Bytecode sidecar cache. The provider atomically validates a candidate and
-  // compiles the fallback, so this layer owns persistence but not fallback
-  // policy. Only real files participate; [eval]/[stdin]/REPL sources do not.
+  // Code cache: Node's compile cache (NODE_COMPILE_CACHE) when it is on,
+  // otherwise the opt-in bytecode sidecar cache. The provider atomically
+  // validates a candidate and compiles the fallback, so this layer owns
+  // persistence but not fallback policy. Only real files participate;
+  // [eval]/[stdin]/REPL sources do not.
   EdgeBytecode cjs_bytecode;
+  edge_compile_cache::Entry compile_cache;
   std::string sidecar_source_path;
   std::string sidecar_source_utf8;
-  if (edge_bytecode_cache::Enabled()) {
+  bool use_bytecode = false;
+  bool has_cache = false;
+  const uint8_t* cache_bytes = nullptr;
+  size_t cache_size = 0;
+  edge_bytecode_cache::SidecarPayload payload;
+  if (edge_compile_cache::Enabled()) {
+    use_bytecode = compile_cache.Open(ValueToUtf8(env, filename),
+                                      edge_compile_cache::CodeType::kCommonJS,
+                                      ValueToUtf8(env, code));
+    has_cache = compile_cache.hit();
+    cache_bytes = compile_cache.payload();
+    cache_size = compile_cache.payload_size();
+  } else if (edge_bytecode_cache::Enabled()) {
     std::string filename_utf8 = ValueToUtf8(env, filename);
     fs::path filename_path(filename_utf8);
     if (filename_path.is_absolute() && PathExistsRegularFile(filename_path)) {
+      use_bytecode = true;
       sidecar_source_path = std::move(filename_utf8);
       sidecar_source_utf8 = ValueToUtf8(env, code);
-      edge_bytecode_cache::SidecarPayload payload;
-      const bool has_cache = edge_bytecode_cache::ReadSidecar(
+      has_cache = edge_bytecode_cache::ReadSidecar(
           sidecar_source_path, sidecar_source_utf8,
           edge_bytecode_cache::kFlagCjsFunctionV1, &payload);
-      bool cache_rejected = false;
-      bool can_parse_as_module = false;
-      const napi_status produce_status = cjs_bytecode.Open(
-          env,
-          code,
-          filename,
-          unofficial_napi_bytecode_shape_cjs_function,
-          params,
-          host_defined_option_id,
-          0,
-          0,
-          has_cache ? payload.data() : nullptr,
-          has_cache ? payload.payload_size : 0,
-          has_cache,
-          &cache_rejected,
-          &can_parse_as_module);
-      if (produce_status != napi_ok || !cjs_bytecode) {
-        if (produce_status == napi_pending_exception && should_detect_module && can_parse_as_module) {
-          bool has_pending = false;
-          napi_value ignored = nullptr;
-          if (napi_is_exception_pending(env, &has_pending) == napi_ok && has_pending) {
-            (void)napi_get_and_clear_last_exception(env, &ignored);
-          }
-          return CreateContextifyCjsLoaderResult(env, nullptr, true);
+      cache_bytes = has_cache ? payload.data() : nullptr;
+      cache_size = has_cache ? payload.payload_size : 0;
+    }
+  }
+  if (use_bytecode) {
+    bool cache_rejected = false;
+    bool can_parse_as_module = false;
+    const napi_status produce_status = cjs_bytecode.Open(
+        env,
+        code,
+        filename,
+        unofficial_napi_bytecode_shape_cjs_function,
+        params,
+        host_defined_option_id,
+        0,
+        0,
+        cache_bytes,
+        cache_size,
+        has_cache,
+        &cache_rejected,
+        &can_parse_as_module);
+    if (produce_status != napi_ok || !cjs_bytecode) {
+      compile_cache.CompileFailed();
+      if (produce_status == napi_pending_exception && should_detect_module && can_parse_as_module) {
+        bool has_pending = false;
+        napi_value ignored = nullptr;
+        if (napi_is_exception_pending(env, &has_pending) == napi_ok && has_pending) {
+          (void)napi_get_and_clear_last_exception(env, &ignored);
         }
-        return nullptr;  // Preserve the compile error.
+        return CreateContextifyCjsLoaderResult(env, nullptr, true);
       }
-      if (!has_cache || cache_rejected) {
-        if (cache_rejected) edge_bytecode_cache::RemoveSidecar(sidecar_source_path);
-        napi_value cache_buffer = nullptr;
-        if (cjs_bytecode.Serialize(&cache_buffer) == napi_ok && cache_buffer != nullptr) {
-          EdgeBufferLease bytes;
-          if (AcquireArrayBufferView(env, cache_buffer, &bytes) && bytes.size() > 0) {
+      return nullptr;  // Preserve the compile error.
+    }
+    const bool save = compile_cache.active() ? compile_cache.NeedsSave(cache_rejected)
+                                             : (!has_cache || cache_rejected);
+    if (save) {
+      if (cache_rejected && !compile_cache.active()) {
+        edge_bytecode_cache::RemoveSidecar(sidecar_source_path);
+      }
+      napi_value cache_buffer = nullptr;
+      if (cjs_bytecode.Serialize(&cache_buffer) == napi_ok && cache_buffer != nullptr) {
+        EdgeBufferLease bytes;
+        if (AcquireArrayBufferView(env, cache_buffer, &bytes) && bytes.size() > 0) {
+          if (compile_cache.active()) {
+            compile_cache.Save(bytes.data(), bytes.size());
+          } else {
             edge_bytecode_cache::WriteSidecar(sidecar_source_path,
                                               sidecar_source_utf8,
                                               edge_bytecode_cache::kFlagCjsFunctionV1,
@@ -4774,6 +4883,9 @@ static napi_value CreateModulesBinding(napi_env env) {
 
   napi_value out = nullptr;
   if (napi_create_object(env, &out) != napi_ok || out == nullptr) return undefined;
+
+  // NODE_COMPILE_CACHE turns the cache on before any user module compiles.
+  edge_compile_cache::EnableFromEnvironment(env);
 
   auto define_method = [&](const char* method_name, napi_callback cb) -> bool {
     napi_value fn = nullptr;

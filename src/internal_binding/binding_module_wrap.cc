@@ -16,6 +16,7 @@
 #include "internal_binding/helpers.h"
 #include "unofficial_napi.h"
 #include "../edge_bytecode_cache.h"
+#include "../edge_compile_cache.h"
 #include "../edge_module_loader.h"
 #include "../edge_path.h"
 #if defined(EDGE_WEBCONTAINER_COMPAT)
@@ -521,47 +522,77 @@ napi_value ModuleWrapCtor(napi_env env, napi_callback_info info) {
           delete instance;
           return nullptr;
         }
-      } else if (edge_bytecode_cache::Enabled() && (argc < 2 || IsNullishValue(env, argv[1])) &&
-                 line_offset == 0 && column_offset == 0) {
-        // Bytecode sidecar cache for file-backed modules loaded by the default
-        // ESM loader (a vm context in argv[1] opts out). Deserialize
-        // <path>.v8b/.qjsb when it matches the exact source, otherwise compile
-        // to a fresh handle and persist it (write-on-first-run). Non-zero
-        // line/column offsets are baked into the payload but absent from the
-        // sidecar key, so they are excluded here — otherwise a
+      } else if ((edge_compile_cache::Enabled() || edge_bytecode_cache::Enabled()) &&
+                 (argc < 2 || IsNullishValue(env, argv[1])) && line_offset == 0 && column_offset == 0) {
+        // Code cache for file-backed modules loaded by the default ESM loader
+        // (a vm context in argv[1] opts out): Node's compile cache
+        // (NODE_COMPILE_CACHE) when it is on, otherwise the opt-in bytecode
+        // sidecar <path>.v8b/.qjsb. A cache is taken when it matches the
+        // exact source; otherwise the module is compiled to a fresh handle
+        // and persisted (write-on-first-run). Non-zero line/column offsets are
+        // baked into the payload but absent from the cache key, so they are
+        // excluded here — otherwise a
         // `new vm.SourceTextModule(src, {identifier:'file://…', lineOffset:N})`
-        // would poison the real loader's sidecar with shifted positions.
+        // would poison the real loader's cache with shifted positions.
         const std::string url_utf8 = argc >= 1 && argv[0] != nullptr ? ValueToUtf8(env, argv[0]) : "";
+        edge_compile_cache::Entry compile_cache;
+        std::string sidecar_source_path;
+        std::string sidecar_source_utf8;
+        bool use_bytecode = false;
+        bool has_cache = false;
+        const uint8_t* cache_bytes = nullptr;
+        size_t cache_size = 0;
+        edge_bytecode_cache::SidecarPayload payload;
         if (url_utf8.rfind("file://", 0) == 0) {
-          const std::string sidecar_source_path = edge_path::NormalizeFileURLOrPath(url_utf8);
-          std::error_code ec;
-          if (!sidecar_source_path.empty() &&
-              std::filesystem::is_regular_file(std::filesystem::path(sidecar_source_path), ec) && !ec) {
-            const std::string sidecar_source_utf8 = ValueToUtf8(env, argv[2]);
-            edge_bytecode_cache::SidecarPayload payload;
-            const bool has_cache = edge_bytecode_cache::ReadSidecar(
-                sidecar_source_path, sidecar_source_utf8,
-                edge_bytecode_cache::kFlagEsmModuleV1, &payload);
-            bool cache_rejected = false;
-            if (module_bytecode.Open(env,
-                                     argv[2],
-                                     argv[0],
-                                     unofficial_napi_bytecode_shape_module,
-                                     nullptr,
-                                     host_defined_option,
-                                     line_offset,
-                                     column_offset,
-                                     has_cache ? payload.data() : nullptr,
-                                     has_cache ? payload.payload_size : 0,
-                                     has_cache,
-                                     &cache_rejected) == napi_ok &&
-                module_bytecode) {
-              if (!has_cache || cache_rejected) {
-                if (cache_rejected) edge_bytecode_cache::RemoveSidecar(sidecar_source_path);
-                napi_value cache_buffer = nullptr;
-                if (module_bytecode.Serialize(&cache_buffer) == napi_ok && cache_buffer != nullptr) {
-                  EdgeBufferLease data;
-                  if (AcquireArrayBufferView(env, cache_buffer, &data) && data.size() > 0) {
+          if (edge_compile_cache::Enabled()) {
+            use_bytecode = compile_cache.Open(
+                url_utf8, edge_compile_cache::CodeType::kESM, ValueToUtf8(env, argv[2]));
+            has_cache = compile_cache.hit();
+            cache_bytes = compile_cache.payload();
+            cache_size = compile_cache.payload_size();
+          } else {
+            sidecar_source_path = edge_path::NormalizeFileURLOrPath(url_utf8);
+            std::error_code ec;
+            if (!sidecar_source_path.empty() &&
+                std::filesystem::is_regular_file(std::filesystem::path(sidecar_source_path), ec) && !ec) {
+              use_bytecode = true;
+              sidecar_source_utf8 = ValueToUtf8(env, argv[2]);
+              has_cache = edge_bytecode_cache::ReadSidecar(
+                  sidecar_source_path, sidecar_source_utf8,
+                  edge_bytecode_cache::kFlagEsmModuleV1, &payload);
+              cache_bytes = has_cache ? payload.data() : nullptr;
+              cache_size = has_cache ? payload.payload_size : 0;
+            }
+          }
+        }
+        if (use_bytecode) {
+          bool cache_rejected = false;
+          if (module_bytecode.Open(env,
+                                   argv[2],
+                                   argv[0],
+                                   unofficial_napi_bytecode_shape_module,
+                                   nullptr,
+                                   host_defined_option,
+                                   line_offset,
+                                   column_offset,
+                                   cache_bytes,
+                                   cache_size,
+                                   has_cache,
+                                   &cache_rejected) == napi_ok &&
+              module_bytecode) {
+            const bool save = compile_cache.active() ? compile_cache.NeedsSave(cache_rejected)
+                                                     : (!has_cache || cache_rejected);
+            if (save) {
+              if (cache_rejected && !compile_cache.active()) {
+                edge_bytecode_cache::RemoveSidecar(sidecar_source_path);
+              }
+              napi_value cache_buffer = nullptr;
+              if (module_bytecode.Serialize(&cache_buffer) == napi_ok && cache_buffer != nullptr) {
+                EdgeBufferLease data;
+                if (AcquireArrayBufferView(env, cache_buffer, &data) && data.size() > 0) {
+                  if (compile_cache.active()) {
+                    compile_cache.Save(data.data(), data.size());
+                  } else {
                     edge_bytecode_cache::WriteSidecar(sidecar_source_path,
                                                       sidecar_source_utf8,
                                                       edge_bytecode_cache::kFlagEsmModuleV1,
@@ -570,16 +601,17 @@ napi_value ModuleWrapCtor(napi_env env, napi_callback_info info) {
                   }
                 }
               }
-            } else {
-              // Compile failed (syntax error): clear it and let the text path
-              // below regenerate it with the existing error decoration.
-              bool has_pending = false;
-              napi_value ignored = nullptr;
-              if (napi_is_exception_pending(env, &has_pending) == napi_ok && has_pending) {
-                (void)napi_get_and_clear_last_exception(env, &ignored);
-              }
-              module_bytecode.Reset();
             }
+          } else {
+            // Compile failed (syntax error): clear it and let the text path
+            // below regenerate it with the existing error decoration.
+            compile_cache.CompileFailed();
+            bool has_pending = false;
+            napi_value ignored = nullptr;
+            if (napi_is_exception_pending(env, &has_pending) == napi_ok && has_pending) {
+              (void)napi_get_and_clear_last_exception(env, &ignored);
+            }
+            module_bytecode.Reset();
           }
         }
       }
