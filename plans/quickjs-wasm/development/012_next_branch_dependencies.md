@@ -65,3 +65,23 @@ repositories. `test-and-build.yml` also runs on pushes to `next`.
 - Under `build-wasix-napi/target/release/napi_wasmer`: `--version`, an ICU
   `Intl.NumberFormat` call, WebAssembly instantiation, and an HTTP
   server/fetch round trip all work.
+
+## Node test lane under the new runner
+
+`make test-wasix-quickjs-only` with `WASIX_RUNNER_KIND=napi` and
+`WASIX_RUNNER_BIN=build-wasix-napi/target/release/napi_wasmer` (2026-12-10):
+
+- First run: 58 failures. Most were `spawn /workspace/build-quickjs-wasix/edgejs.wasm EACCES`:
+  wasmer-next's sandbox only executes files whose mode allows it, and the
+  build left `edgejs.wasm` at `0644`. `quickjs-wasm/build.sh` and
+  `wasix/build-wasix.sh` now `chmod +x` `edge.wasm` and `edgejs.wasm`.
+- After that: 1653 passed, 7 failed. The same `edgejs.wasm` under the released
+  `wasmer` CLI (7.5.0, the CI lane) has 1 failure
+  (`test-tls-ip-servername-deprecation`). The 7 are runner gaps, not Edge
+  regressions:
+  - `test-buffer-constructor-node-modules{,-paths}`: a child's stderr is empty.
+  - `test-http-debug`, `test-http2-debug`: `NODE_DEBUG` does not reach the child.
+  - `test-http-max-header-size`: `--max-http-header-size` does not reach the child.
+  - `test-tty-stdout-resize`: the TTY size does not change.
+  - `test-x509-escaping`: `call stack exhausted`; the wasmer lane passes
+    `--stack-size 4194304`, and the napi runner has no such option.

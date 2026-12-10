@@ -258,4 +258,8 @@ python3 "${VALIDATE_WASM}" \
 
 "${SCRIPT_DIR}/stage-pnpm.sh"
 
+# Guests spawn edgejs.wasm as their own child process (process.execPath), and
+# wasmer-next's sandbox only executes files whose mode allows it.
+chmod +x "${BUILD_DIR}/edge.wasm" "${BUILD_DIR}/edgejs.wasm"
+
 echo "Built QuickJS WASIX targets at ${BUILD_DIR}/edge.wasm and ${BUILD_DIR}/edgejs.wasm"

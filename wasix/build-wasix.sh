@@ -159,4 +159,8 @@ python3 "${VALIDATE_WASM}" \
   --cmake-cache "${BUILD_DIR}/CMakeCache.txt" \
   "${BUILD_DIR}/edgejs.wasm"
 
+# Guests spawn edgejs.wasm as their own child process (process.execPath), and
+# wasmer-next's sandbox only executes files whose mode allows it.
+chmod +x "${BUILD_DIR}/edge.wasm" "${BUILD_DIR}/edgejs.wasm"
+
 echo "Built WASIX targets at ${BUILD_DIR}/edge.wasm and ${BUILD_DIR}/edgejs.wasm"
