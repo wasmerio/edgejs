@@ -146,7 +146,7 @@ while adopting upstream QuickJS-NG master; validation across all three repos.
 
 ### 🟠 [016_quickjs_wasmer_host_signals.md](node-compat/edgejs/016_quickjs_wasmer_host_signals.md): native QuickJS Wasmer host signal interception
 
-### 🔴 [017_vinext_rolldown_wasi_threads.md](node-compat/edgejs/017_vinext_rolldown_wasi_threads.md): vinext rolldown WASI threads on QuickJS WASIX
+### ▶️ [017_vinext_rolldown_wasi_threads.md](node-compat/edgejs/017_vinext_rolldown_wasi_threads.md): vinext rolldown WASI threads on QuickJS WASIX
 
 Edge side of wasmerio/edgejs#140 ported to `next`; blocked on guest re-entry
 that cannot suspend in the native Wasmer runtime.
