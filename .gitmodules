@@ -7,7 +7,7 @@
 [submodule "napi"]
 	path = napi
 	url = https://github.com/wasmerio/napi.git
-	branch = main
+	branch = next
 [submodule "ssl-certs"]
 	path = ssl-certs
 	url = https://github.com/wasix-org/ssl-certs.git

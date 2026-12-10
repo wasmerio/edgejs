@@ -19,6 +19,7 @@ on:
   push:
     branches:
       - main
+      - next
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -560,6 +561,13 @@ jobs:
         run: |
           set -euo pipefail
           make validate-wasix-imports
+
+      # napi's standalone runner builds on wasmer-next, which is private.
+      - name: Setup Wasmer sources
+        uses: ./.github/actions/setup-wasmer-sources
+        with:
+          github-app-client-id: ${{ secrets.CROSS_DEPENDENCY_GITHUB_APP_CLIENT_ID }}
+          github-app-private-key: ${{ secrets.CROSS_DEPENDENCY_GITHUB_APP_PRIVATE_KEY }}
 
       # Build the host provider from the exact N-API revision pinned by EdgeJS.
       # This standalone runner replaces test-time Wasmer CLI provisioning.

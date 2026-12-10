@@ -1,0 +1,107 @@
+name: Setup Wasmer sources
+description: >
+  Mirrors wasmerio/napi's .github/actions/setup-wasmer-sources (napi's standalone runner build, make build-napi-wasmer-cli, fetches wasmer-next).
+  Configure Cargo Git CLI access to the Wasmer sources. wasmerio/wasmer-next is
+  private, and so are three of the submodules Cargo checks out with it
+  (wasmerio/gui, wasmerio/media, wasmerio/webgpu). They are fetched with a
+  short-lived GitHub App installation token.
+
+inputs:
+  github-app-client-id:
+    description: >
+      Client ID of a GitHub App with Contents-read access to wasmerio/wasmer-next,
+      wasmerio/gui, wasmerio/media and wasmerio/webgpu. When omitted, these must
+      be reachable through credentials that are already configured (for example
+      GIT_CREDENTIALS in release workflows).
+    required: false
+    default: ""
+  github-app-private-key:
+    description: PEM private key of the GitHub App given in github-app-client-id.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Validate GitHub App inputs
+      shell: bash
+      env:
+        APP_CLIENT_ID: ${{ inputs.github-app-client-id }}
+        APP_PRIVATE_KEY: ${{ inputs.github-app-private-key }}
+      run: |
+        set -Eeuo pipefail
+        if [[ -n "$APP_CLIENT_ID" && -z "$APP_PRIVATE_KEY" ]] ||
+          [[ -z "$APP_CLIENT_ID" && -n "$APP_PRIVATE_KEY" ]]; then
+          echo "::error::github-app-client-id and github-app-private-key must be provided together (secrets are unavailable to fork PRs)."
+          exit 1
+        fi
+        # edgejs has no other credentials for the private wasmer-next.
+        if [[ -z "$APP_CLIENT_ID" ]]; then
+          echo "::error::CROSS_DEPENDENCY_GITHUB_APP_CLIENT_ID and CROSS_DEPENDENCY_GITHUB_APP_PRIVATE_KEY are not available to this repository, so cargo cannot fetch the private wasmerio/wasmer-next. An org admin must add wasmerio/edgejs to both org secrets' selected repositories."
+          exit 1
+        fi
+
+    - name: Configure HTTPS fetches
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        git config --global --replace-all \
+          url.https://github.com/.insteadOf ssh://git@github.com/
+        git config --global --add \
+          url.https://github.com/.insteadOf git@github.com:
+        echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
+
+    - name: Mint Wasmer sources access token
+      id: app-token
+      if: ${{ inputs.github-app-client-id != '' }}
+      uses: actions/create-github-app-token@v3
+      with:
+        client-id: ${{ inputs.github-app-client-id }}
+        private-key: ${{ inputs.github-app-private-key }}
+        owner: wasmerio
+        # wasmer-next and the private submodules Cargo clones with it.
+        repositories: |
+          wasmer-next
+          gui
+          media
+          webgpu
+        permission-contents: read
+
+    - name: Configure Wasmer sources credentials
+      if: ${{ inputs.github-app-client-id != '' }}
+      shell: bash
+      env:
+        WASMER_NEXT_TOKEN: ${{ steps.app-token.outputs.token }}
+      run: |
+        set -Eeuo pipefail
+
+        # Keep the token out of git config; the helper reads it on demand.
+        token_file="$RUNNER_TEMP/wasmer-next-token"
+        install -m 600 /dev/null "$token_file"
+        printf '%s' "$WASMER_NEXT_TOKEN" > "$token_file"
+
+        # Scope the credentials to these repositories so other GitHub fetches
+        # are unaffected.
+        git config --global credential.useHttpPath true
+        for url in \
+          "https://github.com/wasmerio/wasmer-next" \
+          "https://github.com/wasmerio/wasmer-next.git" \
+          "https://github.com/wasmerio/gui" \
+          "https://github.com/wasmerio/gui.git" \
+          "https://github.com/wasmerio/media" \
+          "https://github.com/wasmerio/media.git" \
+          "https://github.com/wasmerio/webgpu" \
+          "https://github.com/wasmerio/webgpu.git"; do
+          git config --global credential."$url".helper \
+            "!f() { test -r '$token_file' || return 0; \
+                    echo username=x-access-token; \
+                    echo \"password=\$(cat '$token_file')\"; }; f"
+          # Keep a checkout GITHUB_TOKEN header from overriding these credentials.
+          git config --global http."$url".extraheader ''
+        done
+
+        for repo in wasmer-next gui media webgpu; do
+          GIT_TERMINAL_PROMPT=0 git ls-remote --exit-code \
+            "https://github.com/wasmerio/$repo" HEAD >/dev/null
+          echo "cargo can reach wasmerio/$repo"
+        done
