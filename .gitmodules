@@ -19,3 +19,6 @@
 	path = deps/openssl-wasix
 	url = https://github.com/wasix-org/openssl.git
 	branch = wasix-3.5.8
+[submodule "deps/uvwasi"]
+	path = deps/uvwasi
+	url = https://github.com/nodejs/uvwasi.git
