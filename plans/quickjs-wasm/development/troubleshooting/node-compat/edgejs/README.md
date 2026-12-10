@@ -17,3 +17,4 @@ in EdgeJS itself rather than hidden behind removed N-API compatibility files.
 - [Evaluated synthetic module linking](014_napi_realms_module_linking.md)
 - [V8 raw-test fork safety](015_v8_raw_test_fork_safety.md)
 - [QuickJS Wasmer host signals](016_quickjs_wasmer_host_signals.md)
+- [vinext: rolldown WASI threads](017_vinext_rolldown_wasi_threads.md)
