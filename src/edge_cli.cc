@@ -280,6 +280,10 @@ int RunWithFreshEnv(const std::function<int(napi_env)>& runner,
                  exit_code,
                  (error_out != nullptr && !error_out->empty()) ? error_out->c_str() : "<none>");
   }
+  // Cleanup may have to end the process itself (see StopWorkersForEnv).
+  if (auto* environment = EdgeEnvironmentGet(env); environment != nullptr) {
+    environment->set_exit_code(exit_code);
+  }
   EdgeEnvironmentRunCleanup(env);
   EdgeEnvironmentRunAtExitCallbacks(env);
   EdgeEnvironmentDetach(env);

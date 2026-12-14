@@ -2,8 +2,8 @@
 
 | | | Remarks |
 | --- | --- | --- |
-| **Status** | ▶️ | Edge side ported to `next`. Runtime fixes are on unmerged engine and wasmer-next branches; `vinext build` completes with them, but exits 137. |
-| **Severity** | High | `vinext build` / `vinext dev` need the runtime fixes merged and pinned in napi; the exit status is wrong while workers are alive. |
+| **Status** | 🟠 | `vinext build` completes and exits 0 on unpatched wasmer-engine and wasmer-next `main`. `worker.terminate()` on a blocked worker still never settles on QuickJS. |
+| **Severity** | Medium | vinext works. The remaining gap needs a QuickJS change. |
 
 ## Context
 
@@ -30,9 +30,9 @@ re-creation on `next` (wasmer-engine main, wasmer-next, napi `next`).
 | NUL characters in module source | napi `napi_util__::to_utf8`, module wrap `value_to_string` | vinext's dist holds a literal NUL in a template string; `JS_ToCString` + `std::string(str)` cut the source there ("unexpected end of string"). |
 | Worker termination on WASIX | `src/internal_binding/binding_worker.cc` | #140 sent `pthread_kill(thread, SIGKILL)`; under wasmer-next that call never returns (and SIGKILL is process-directed in POSIX). The ordinary stop path terminates workers, so the port drops it, and with it #140's `lib/internal/worker.js` changes. |
 
-## Runtime blocker
+## Runtime blocker (fixed by wasmer-next#194)
 
-Under `napi_wasmer` (napi `next`, wasmer-next SDK, engine main):
+Under `napi_wasmer`, rolldown's WASI module loaded and then trapped:
 
 ```text
 WasmError [RuntimeError]: RuntimeError: RuntimeError: async imported function yielded when not called via `Function::call_async`
@@ -44,122 +44,58 @@ WasmError [RuntimeError]: RuntimeError: RuntimeError: async imported function yi
 The guest calls `wasm_func_call` (a sync import of `wasmer-c-api-imports`),
 which runs rolldown with `Function::call`; rolldown calls an import that the
 guest created with `wasm_func_new_with_env`, and `call_guest_wasm_callback`
-re-enters the guest with `Function::call` too. A WASIX v2 syscall that has to
-wait inside that callback (a lock that a rolldown worker thread holds) yields,
-and the engine traps because nothing up the stack is `call_async`.
+re-enters the guest with `Function::call` too. A WASIX syscall that has to wait
+inside that callback (a lock that a rolldown worker thread holds, a file or
+pipe read) used to yield, and the engine traps because nothing up the stack is
+`call_async`.
 
-wasmerio/wasmer-next#171 solves the same problem in the browser: the kernel
-parks the thread (`wlk_host::set_thread_blocking`) when
-`wasmer::js::guest_cannot_suspend()` is true. The sys backend has no such
-signal, and the native SDK registers no probe, so native runners trap.
+The trap also unwound the guest's C++ frames without running destructors, so
+the callback's N-API handle scope stayed open and the process then aborted with
+`Assertion failed: owner == this (napi_scope.cc: escape_value)`. That assertion
+is a symptom, not a separate N-API bug.
 
-The released `wasmer` CLI (7.5.0, WASIX v1, blocking syscalls) cannot be used
-instead: it lacks the shared-memory imports
-(`wasm_c_api_v0.wasm_memory_share: unknown import`).
+wasmerio/wasmer-next#194 fixes it for every syscall: a native syscall import
+parks the guest's host thread until the syscall's waker fires, instead of
+suspending the guest (`docs/SYNC-SYSCALLS.md` there). Edge needs no change for
+it. napi's `Cargo.standalone.toml` pins a wasmer-next revision that has it.
 
-Two fixes were considered, both in the runtime:
+It replaces the two branches this note used to describe, wasmerio/wasmer-engine#171
+and wasmerio/wasmer-next#183. The kick that ends a thread blocked in
+`memory.atomic.wait32` at `exit_group` is on wasmer-next `main` (#169).
 
-1. Give the sys backend a `guest_cannot_suspend()` and register the native
-   SDK's `set_thread_blocking` probe, as #171 does for the browser.
-2. Make `wasmer-c-api-imports`' `wasm_func_call` and guest callbacks
-   async-capable (`call_async` all the way down).
+## Process exit with blocked workers (fixed in Edge)
 
-Option 1 alone is not enough. Only #171's futex waits honour the probe, and
-vinext's guests also wait in other syscalls inside callbacks, such as reads on
-the mounted host directory and pipes. Those still trapped.
+rolldown's WASI threads idle in `memory.atomic.wait32`. V8's
+`TerminateExecution` ends such a wait, and `Atomics.wait()`. QuickJS's
+termination ends neither, so Edge's exit path joined those workers forever and
+the process never ended after "Build complete". Native QuickJS builds of `main`
+hang the same way; V8 builds do not.
 
-A trap inside a guest callback also unwinds the guest's frames without running
-C++ destructors. The callback's N-API handle scope then stays open, and the
-next `EscapableHandleScope::Escape` aborts the process:
+`StopWorkersForEnv` (`src/internal_binding/binding_worker.cc`) now asks every
+worker to stop first. On QuickJS, if one has not stopped after 500 ms, the main
+thread hard-exits with the process's exit code. Node also hard-exits the main
+thread once its workers have stopped. `exit_group` ends the blocked threads.
+Regression test: `tests/js/worker-exit-blocked.js`.
 
-```text
-Assertion failed: owner == this (napi/quickjs/src/internal/napi_scope.cc: escape_value: 60)
-```
+An earlier version of this note reported exit status 137 and could not name the
+sender of the SIGKILL. The sender was #140's `pthread_kill(thread, SIGKILL)`:
+that `edgejs.wasm` was older than the source that drops it. A current build
+does not exit with 137.
 
-This assertion is a symptom of the trap, not a separate N-API bug.
+Exit codes under `napi_wasmer` with wasmer-next 546c40f0:
 
-### Runtime fix (2026-12-10)
+| Script | Before | Now |
+| --- | --- | --- |
+| idle Worker (`setInterval`), then `process.exit(5)` | 5 | 5 |
+| Worker in `Atomics.wait`, then `process.exit(5)` | hang | 5 |
+| unref'd Worker in `Atomics.wait`, `process.exitCode = 7` | hang | 7 |
+| rolldown `generate` | hang | 0 |
+| `vinext build` | hang | 0 |
+| `await worker.terminate()` on a Worker in `Atomics.wait` | hang | hang |
 
-The fix generalises option 1 in the engine:
-
-- **wasmer-engine** (`sys/guest-cannot-suspend`):
-  - `wasmer_engine::sys::guest_cannot_suspend()` says whether the import
-    future being polled belongs to a guest entered with `Function::call`.
-  - `wasmer_engine::sys::block_guests_that_cannot_suspend()` is a
-    process-wide opt-in. With it, such a future blocks its thread until it is
-    ready, instead of trapping with `YieldOutsideAsyncContext`. Its wakes must
-    then come from other threads.
-- **wasmer-next** (`native/block-guests-that-cannot-suspend`, on top of #171):
-  - The native SDK opts in. Natively, tokio's workers drive I/O and timers,
-    blocking work has its own pool, and each guest thread runs on its own host
-    thread.
-
-With that, `vinext build` completes: client and server environments are built,
-and `dist/` is written ("Build complete").
-
-### Exit with rolldown's worker threads
-
-After the build, the process does not exit. rolldown's WASI threads idle in
-`memory.atomic.wait32` on their shared memory, which waits in the engine's own
-queue. wasmer-next documents this limitation
-(`docs/architecture/execution.md#atomic-waits`): a signal, a kill or the
-group's exit does not end such a wait. Edge's exit stops and joins its workers,
-and the group exit waits for every thread.
-
-The same wasmer-next branch fixes this as Linux's `kick_process` does:
-
-- A task's `WorkFlag` carries a kick.
-- wasix-exec sets the kick to an interrupt of the task's store at the first
-  syscall of each task. It clears the kick when an instance switches tasks.
-- The kernel queues a kick for every task a fatal signal wakes
-  (`complete_signal`), and runs it once the group's state is unlocked. Waking a
-  store's pending calls may poll them at once.
-- The store interrupt ends the engine wait. The invocation ends with
-  `HostInterrupt`, and the kernel already turns that into the pending fatal
-  signal (`fault_with_cause`).
-
-The test `exit_group_ends_a_thread_blocked_in_an_atomic_wait` in
-`lib/wasix/runtime/tests/machine.rs` covers it. It fails (10 s timeout) without
-the kick.
-
-With the kick, `vinext build` writes `dist/` and the process ends on its own in
-about 76 s. Without it, the process stays in rolldown's worker wait until it is
-killed.
-
-### Exit status 137 while a worker is alive
-
-`process.exit(n)` with a `worker_threads` Worker alive ends with 137
-(128 + SIGKILL) instead of `n`. `vinext build` hits this too. The cause is
-pre-existing: the same runner without the kick changes also gives 137. Probes
-(run under `napi_wasmer` with `--cwd /app -- /app/<file>.mjs`):
-
-| Script | Exit |
-| --- | --- |
-| `process.exitCode=3` | 3 |
-| `console.log("hi");process.exit(4)` | 4 |
-| idle Worker (`setInterval`), then `process.exit(5)` after 500 ms | 137 |
-| Worker in `Atomics.wait`, then `process.exit(5)` | 137 |
-
-A temporary `eprintln!` in wasmer-next's v1 `thread_signal` shows the main
-thread calls `thread_signal(<worker tid>, 9)`, and `proc_exit` is never
-reached. The guest stack runs from QuickJS's interpreter through the
-`reallyExit` binding into a function that loops over a thread list (each
-entry's `pthread_t` at offset 160) and calls `pthread_kill(t, SIGKILL)`.
-
-The adapter maps `thread_signal` to `tgkill`. On Linux, SIGKILL sent to one
-thread kills the whole group, so 137 wins the group exit before Edge calls
-`exit(n)`. The sender is not Edge's own source, the in-tree libuv, or the
-wasixcc sysroot's libc (only `pthread_cancel.o` references `pthread_kill`,
-with signal 33). The functions have no DWARF, so its source is still unknown.
-
-Next steps:
-
-1. Identify the sender. Build Edge with names kept (`-g` or `--profiling-funcs`)
-   and map the frames from the `thread_signal` backtrace.
-2. Then decide which side to fix:
-   - Edge/libc: end the thread without a group-wide SIGKILL.
-   - The v1 adapter: give `thread_signal(SIGKILL)` the per-thread meaning that
-     WASIX v1 guests expect.
+The last row is the remaining gap. It needs QuickJS's `js_atomics_wait` to wake
+when the runtime is terminated; a worker blocked inside a WebAssembly wait also
+needs an engine interrupt.
 
 ## Reproduction
 
@@ -177,22 +113,18 @@ Smaller: `rolldown({ input })` then `bundle.generate()` reaches the same trap.
 
 ## Verified
 
-- `quickjs-wasm/build.sh` builds on this branch; the no-N-API-imports check passes.
-- `worker_threads`: post, receive and `terminate()` (exit code 0 after natural
-  exit, `terminate()` resolves) on QuickJS WASIX under `napi_wasmer`.
-- Module, CJS and `vm` source with an embedded NUL compiles on native QuickJS.
-- vinext gets past config loading and into rolldown's WASI module and its
-  callbacks before the runtime trap.
-- With the patched engine and wasmer-next (2026-12-10), under a `napi_wasmer`
-  built from napi `next` with `[patch]` entries for both:
-  - rolldown `generate` exits 0.
-  - The programmatic vite build exits 0.
-  - `vinext build` completes and exits by itself with status 137 (see above).
-  - Runtime tests:
-    - The engine's `async_contract` and `async_block_cannot_suspend` pass.
-    - wasix-runtime `machine` passes 26 and ignores 2, including the new
-      exit_group test.
-    - wasix-exec lib: 93 passed.
-    - wlk-syscalls: 31 passed.
-    - wlk-kernel: 1262 passed. The 12 `tests::mapped::*` failures happen on
-      the unmodified base too.
+2026-12-14, on wasmer-engine `main` 05e250b4 and wasmer-next `main` 546c40f0,
+with no `[patch]` entries:
+
+- `vinext build` exits 0 in about 71 s, the same as with the earlier patched
+  runner.
+- `vinext start` answers `/` and `/api/hello` with 200, requested from inside
+  the guest. The runner does not publish guest listeners on the host.
+- napi's CI test set passes on the new pins (macOS arm64).
+- Native QuickJS (WebAssembly off): the worker tests in `tests/js` pass, and
+  Node's `test-worker-*` gives 110 passes, against 109 for `next`.
+- `quickjs-wasm/build.sh` builds; the no-N-API-imports check passes.
+
+Not verified: a native QuickJS build with WebAssembly on. It needs a Wasmer C
+API release that has engine main's shared-memory functions, and no release up
+to 7.6.0 has them.
