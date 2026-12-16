@@ -40,6 +40,7 @@ duplicating issue details.
 | 🟠 | High | [010_stream_wrapper_unwrap_fallback.md](node-compat/edgejs/010_stream_wrapper_unwrap_fallback.md) | Stream wrapper unwrap fallback |
 | 🟠 | Medium | [012_v8_ctest_environment_attach.md](node-compat/edgejs/012_v8_ctest_environment_attach.md) | V8 CTest runtime fixture environment attachment |
 | ▶️ | High | [013_native_buffer_lease_regressions.md](node-compat/edgejs/013_native_buffer_lease_regressions.md) | Native buffer lease regressions |
+| 🟠 | High | [017_structured_clone_prepass_identity.md](node-compat/edgejs/017_structured_clone_prepass_identity.md) | Structured-clone pre-pass cycles and shared identity |
 | 🟠 | Medium | [016_napi_extern_wasix_linkage.md](node-compat/deploy/016_napi_extern_wasix_linkage.md) | `NAPI_EXTERN=` WASIX linkage rule |
 | 🟠 | Low | [017_framework_static_server_adapters.md](node-compat/deploy/017_framework_static_server_adapters.md) | Framework static and ad hoc server adapters |
 | 🟠 | Medium | [018_pnpm_deploy_graph_materialization.md](node-compat/deploy/018_pnpm_deploy_graph_materialization.md) | pnpm deploy graph materialization |
@@ -145,6 +146,13 @@ while adopting upstream QuickJS-NG master; validation across all three repos.
 ### 🟠 [015_v8_raw_test_fork_safety.md](node-compat/edgejs/015_v8_raw_test_fork_safety.md): fresh process isolation for V8 raw fixtures
 
 ### 🟠 [016_quickjs_wasmer_host_signals.md](node-compat/edgejs/016_quickjs_wasmer_host_signals.md): native QuickJS Wasmer host signal interception
+
+### 🟠 [017_structured_clone_prepass_identity.md](node-compat/edgejs/017_structured_clone_prepass_identity.md): structured-clone pre-pass cycles and shared identity
+
+The messaging binding's host-object pre-pass and restore walk had no memo, so
+cyclic messages overflowed the stack and shared references arrived as copies
+on both engines. Each walk now uses its own `SafeMap` and
+includes JS clone hook data. Mixed container graphs still have limitations.
 
 ### 🟢 [023_imported_cache_buffer_callback_reentry.md](node-compat/napi/023_imported_cache_buffer_callback_reentry.md): cache serialization guest callback reentry
 
