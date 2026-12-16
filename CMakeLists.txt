@@ -112,6 +112,13 @@ elseif(EDGE_NAPI_PROVIDER STREQUAL "quickjs")
     "Path to QuickJS headers" FORCE)
   set(NAPI_QUICKJS_BUILD_TESTS "${EDGE_BUILD_NAPI_TESTS}" CACHE BOOL "" FORCE)
   add_subdirectory("${PROJECT_ROOT}/napi/quickjs" "${CMAKE_CURRENT_BINARY_DIR}/napi-quickjs")
+  # QuickJS has no WebAssembly: napi's WebAssembly extension provides it over
+  # this Wasm C API, and the runtime installs it in every env.
+  if(EDGE_QUICKJS_WEBASSEMBLY_ENABLED)
+    set(NAPI_WEBASSEMBLY_C_API_TARGET edge_quickjs_wasmer_c_api CACHE STRING "" FORCE)
+    add_subdirectory("${PROJECT_ROOT}/napi/extensions/webassembly"
+                     "${CMAKE_CURRENT_BINARY_DIR}/napi-webassembly")
+  endif()
 endif()
 
 edge_add_vendored_deps()
@@ -233,6 +240,7 @@ function(edge_apply_runtime_compile_surface target_name)
       edge_ncrypto
       edge_brotli
       edge_nghttp2
+      edge_uvwasi
       edge_zstd
       uv_a
       c-ares::cares
@@ -276,14 +284,14 @@ add_library(edge_runtime_core OBJECT EXCLUDE_FROM_ALL
   ${EDGE_RUNTIME_CORE_SOURCES}
 )
 edge_apply_runtime_compile_surface(edge_runtime_core)
+if(EDGE_QUICKJS_WEBASSEMBLY_ENABLED)
+  target_compile_definitions(edge_runtime_core PRIVATE EDGE_QUICKJS_WEBASSEMBLY=1)
+endif()
 if(EDGE_IS_WASIX_TARGET)
   target_compile_definitions(edge_runtime_core PRIVATE
     EDGE_WEBCONTAINER_COMPAT=1
     EDGE_WEBCONTAINER_VERSION=\"${EDGE_WEBCONTAINER_VERSION}\"
   )
-endif()
-if(EDGE_QUICKJS_WEBASSEMBLY_ENABLED)
-  target_compile_definitions(edge_runtime_core PRIVATE EDGE_QUICKJS_WEBASSEMBLY=1)
 endif()
 
 add_library(edge_bindings OBJECT EXCLUDE_FROM_ALL
@@ -310,19 +318,12 @@ add_library(edge_runtime STATIC
 )
 edge_add_builtin_catalog(edge_runtime)
 edge_apply_runtime_compile_surface(edge_runtime)
-if(EDGE_QUICKJS_WEBASSEMBLY_ENABLED)
-  target_sources(edge_runtime PRIVATE
-    src/webassembly/edge_wasm.cc
-  )
-  target_link_libraries(edge_runtime PRIVATE edge_quickjs_wasmer_c_api)
-  target_compile_definitions(edge_runtime PRIVATE
-    EDGE_QUICKJS_WEBASSEMBLY=1
-    $<$<BOOL:${EDGE_IS_WASIX_TARGET}>:EDGE_QUICKJS_WEBASSEMBLY_IMPORTS=1>
-  )
-endif()
 if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
   target_link_libraries(edge_runtime PUBLIC napi_v8)
 elseif(EDGE_NAPI_PROVIDER STREQUAL "quickjs")
+  if(EDGE_QUICKJS_WEBASSEMBLY_ENABLED)
+    target_link_libraries(edge_runtime PUBLIC napi_webassembly)
+  endif()
   target_link_libraries(edge_runtime PUBLIC napi_quickjs)
 endif()
 if(EDGE_IS_WASIX_TARGET)

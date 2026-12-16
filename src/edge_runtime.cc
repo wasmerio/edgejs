@@ -76,8 +76,9 @@
 #include "internal_binding/binding_module_wrap.h"
 
 #if defined(EDGE_NAPI_QUICKJS) && defined(EDGE_QUICKJS_WEBASSEMBLY)
-#include "webassembly/edge_wasm.h"
+#include "napi_webassembly.h"
 #endif
+
 
 namespace {
 
@@ -3086,10 +3087,9 @@ int RunScriptWithGlobals(napi_env env,
     define_hidden_global("getLinkedBinding", get_linked_binding);
   }
 #if defined(EDGE_NAPI_QUICKJS) && defined(EDGE_QUICKJS_WEBASSEMBLY)
-  if (!EdgeInstallQuickJsWebAssembly(env, error_out)) {
-    if (error_out != nullptr && error_out->empty()) {
-      *error_out = "Failed to install QuickJS WebAssembly";
-    }
+  // QuickJS has no WebAssembly; napi's extension provides it.
+  if (napi_webassembly_install(env) != napi_ok) {
+    if (error_out != nullptr) *error_out = "Failed to install WebAssembly";
     return 1;
   }
 #endif

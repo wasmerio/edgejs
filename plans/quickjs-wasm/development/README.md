@@ -69,6 +69,7 @@ canonical home for known incompatibilities once a troubleshooting page exists.
 | [dev_009_napi_pr61_main_sync](dev_009_napi_pr61_main_sync/) | ▶️ | Sync N-API PR #61 with `main`, combine its Wasmer store-lending stack into SDK PR #6956, and advance EdgeJS PR #149 through green verification. |
 | [dev_010_v8_1199_integration](dev_010_v8_1199_integration/) | 🟠 | Custom V8 build 11.9.9 integration passes the native Node lane; a pre-existing intermittent REPL CTest failure is documented. |
 | [dev_010_quickjs_upstream_sync](dev_010_quickjs_upstream_sync/) | ▶️ | Synchronize the QuickJS fork with upstream master and validate N-API/EdgeJS integration PRs. |
+| [dev_016_napi_webassembly](dev_016_napi_webassembly/) | 🟢 | WebAssembly for QuickJS moved from Edge into napi as a provider-neutral module; no new public N-API methods. |
 
 ## Status Icons
 

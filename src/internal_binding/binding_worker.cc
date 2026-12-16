@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -108,6 +109,7 @@ struct Worker {
   std::atomic<bool> completion_async_initialized{false};
   std::atomic<bool> started{false};
   std::atomic<bool> thread_joined{true};
+  std::atomic<bool> thread_finished{false};
   std::atomic<bool> has_ref{true};
   std::atomic<bool> stop_requested{false};
   std::atomic<bool> parent_env_closing{false};
@@ -406,6 +408,32 @@ void RemoveWorkerFromRegistry(Worker* worker) {
   state->workers.erase(worker);
 }
 
+#if defined(EDGE_NAPI_QUICKJS)
+// V8's TerminateExecution also ends Atomics.wait() and WebAssembly. QuickJS's
+// does not: a worker blocked in either (a rolldown WASI thread waiting for
+// work, for one) never stops, and joining it would hang the process. Node
+// hard-exits the main thread once its workers have stopped; do the same when
+// some worker cannot.
+void ExitProcessIfWorkersCannotStop(napi_env env, const std::vector<Worker*>& workers) {
+  constexpr uint64_t kStopGraceNs = 500ull * 1000 * 1000;
+  if (!EdgeWorkerEnvIsMainThread(env) || EdgeWorkerEnvIsInternalThread(env)) return;
+  auto* environment = EdgeEnvironmentGet(env);
+  if (environment == nullptr) return;
+
+  const uint64_t deadline = uv_hrtime() + kStopGraceNs;
+  for (Worker* worker : workers) {
+    if (worker == nullptr || worker->thread_joined.load(std::memory_order_acquire)) continue;
+    while (!worker->thread_finished.load(std::memory_order_acquire)) {
+      if (uv_hrtime() >= deadline) {
+        std::fflush(nullptr);
+        std::_Exit(environment->exit_code());
+      }
+      uv_sleep(1);
+    }
+  }
+}
+#endif
+
 void StopWorkersForEnv(napi_env env) {
   if (env == nullptr) return;
   std::vector<Worker*> workers;
@@ -422,6 +450,11 @@ void StopWorkersForEnv(napi_env env) {
     if (worker == nullptr) continue;
     worker->parent_env_closing.store(true, std::memory_order_release);
     RequestWorkerStop(worker);
+  }
+#if defined(EDGE_NAPI_QUICKJS)
+  ExitProcessIfWorkersCannotStop(env, workers);
+#endif
+  for (Worker* worker : workers) {
     CleanupWorkerForParentEnvShutdown(worker);
   }
 }
@@ -1572,6 +1605,7 @@ napi_value WorkerImplStartThread(napi_env env, napi_callback_info info) {
         const uintptr_t stack_top = reinterpret_cast<uintptr_t>(&arg);
         uv_thread_setname(wrap->thread_name.c_str());
         WorkerThreadMain(wrap, stack_top);
+        wrap->thread_finished.store(true, std::memory_order_release);
       },
       wrap);
   if (thread_rc != 0) {
@@ -1790,21 +1824,21 @@ napi_value WorkerImplTakeHeapSnapshot(napi_env env, napi_callback_info info) {
 
 napi_value CreateWorkerCtor(napi_env env) {
   static constexpr napi_property_descriptor kProps[] = {
-      {"startThread", nullptr, WorkerImplStartThread, nullptr, nullptr, nullptr, napi_default, nullptr},
-      {"stopThread", nullptr, WorkerImplStopThread, nullptr, nullptr, nullptr, napi_default, nullptr},
-      {"hasRef", nullptr, WorkerImplHasRef, nullptr, nullptr, nullptr, napi_default, nullptr},
-      {"ref", nullptr, WorkerImplRef, nullptr, nullptr, nullptr, napi_default, nullptr},
-      {"unref", nullptr, WorkerImplUnref, nullptr, nullptr, nullptr, napi_default, nullptr},
-      {"getResourceLimits", nullptr, WorkerImplGetResourceLimits, nullptr, nullptr, nullptr, napi_default, nullptr},
-      {"loopStartTime", nullptr, WorkerImplLoopStartTime, nullptr, nullptr, nullptr, napi_default, nullptr},
-      {"loopIdleTime", nullptr, WorkerImplLoopIdleTime, nullptr, nullptr, nullptr, napi_default, nullptr},
-      {"takeHeapSnapshot", nullptr, WorkerImplTakeHeapSnapshot, nullptr, nullptr, nullptr, napi_default, nullptr},
-      {"getHeapStatistics", nullptr, WorkerImplGetHeapStatistics, nullptr, nullptr, nullptr, napi_default, nullptr},
-      {"cpuUsage", nullptr, WorkerImplCpuUsage, nullptr, nullptr, nullptr, napi_default, nullptr},
-      {"startCpuProfile", nullptr, WorkerImplStartCpuProfile, nullptr, nullptr, nullptr, napi_default, nullptr},
-      {"stopCpuProfile", nullptr, WorkerImplStopCpuProfile, nullptr, nullptr, nullptr, napi_default, nullptr},
-      {"startHeapProfile", nullptr, WorkerImplStartHeapProfile, nullptr, nullptr, nullptr, napi_default, nullptr},
-      {"stopHeapProfile", nullptr, WorkerImplStopHeapProfile, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"startThread", nullptr, WorkerImplStartThread, nullptr, nullptr, nullptr, napi_default_method, nullptr},
+      {"stopThread", nullptr, WorkerImplStopThread, nullptr, nullptr, nullptr, napi_default_method, nullptr},
+      {"hasRef", nullptr, WorkerImplHasRef, nullptr, nullptr, nullptr, napi_default_method, nullptr},
+      {"ref", nullptr, WorkerImplRef, nullptr, nullptr, nullptr, napi_default_method, nullptr},
+      {"unref", nullptr, WorkerImplUnref, nullptr, nullptr, nullptr, napi_default_method, nullptr},
+      {"getResourceLimits", nullptr, WorkerImplGetResourceLimits, nullptr, nullptr, nullptr, napi_default_method, nullptr},
+      {"loopStartTime", nullptr, WorkerImplLoopStartTime, nullptr, nullptr, nullptr, napi_default_method, nullptr},
+      {"loopIdleTime", nullptr, WorkerImplLoopIdleTime, nullptr, nullptr, nullptr, napi_default_method, nullptr},
+      {"takeHeapSnapshot", nullptr, WorkerImplTakeHeapSnapshot, nullptr, nullptr, nullptr, napi_default_method, nullptr},
+      {"getHeapStatistics", nullptr, WorkerImplGetHeapStatistics, nullptr, nullptr, nullptr, napi_default_method, nullptr},
+      {"cpuUsage", nullptr, WorkerImplCpuUsage, nullptr, nullptr, nullptr, napi_default_method, nullptr},
+      {"startCpuProfile", nullptr, WorkerImplStartCpuProfile, nullptr, nullptr, nullptr, napi_default_method, nullptr},
+      {"stopCpuProfile", nullptr, WorkerImplStopCpuProfile, nullptr, nullptr, nullptr, napi_default_method, nullptr},
+      {"startHeapProfile", nullptr, WorkerImplStartHeapProfile, nullptr, nullptr, nullptr, napi_default_method, nullptr},
+      {"stopHeapProfile", nullptr, WorkerImplStopHeapProfile, nullptr, nullptr, nullptr, napi_default_method, nullptr},
   };
   napi_value ctor = nullptr;
   if (napi_define_class(env,

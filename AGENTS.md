@@ -211,7 +211,7 @@ plans/quickjs-wasm/development/troubleshooting/node-test/018_tls_securecontext_s
 Most recent Node compatibility troubleshooting note:
 
 ```text
-plans/quickjs-wasm/development/troubleshooting/node-compat/napi/025_lazy_property_realm_lifetime.md
+plans/quickjs-wasm/development/troubleshooting/node-compat/edgejs/017_vinext_rolldown_wasi_threads.md
 ```
 
 Most recent Wasmer deploy troubleshooting note:
