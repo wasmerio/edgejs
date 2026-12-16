@@ -149,6 +149,11 @@ if(TARGET edge AND NOT CMAKE_CROSSCOMPILING)
   )
   set_tests_properties(edge.messageport_stopped_port_idle PROPERTIES TIMEOUT 60)
   add_test(
+    NAME edge.structured_clone_cycles_identity
+    COMMAND $<TARGET_FILE:edge> "${EDGE_ROOT}/tests/js/structured-clone-cycles-identity.js"
+  )
+  set_tests_properties(edge.structured_clone_cycles_identity PROPERTIES TIMEOUT 60)
+  add_test(
     NAME edge.child_exit_signal
     COMMAND $<TARGET_FILE:edge> "${EDGE_ROOT}/tests/js/child-exit-signal.js"
   )

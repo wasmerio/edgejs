@@ -1042,19 +1042,97 @@ napi_value RestoreTransferredPortsInValue(napi_env env,
                                           ReceivedTransferredPortState* state,
                                           std::vector<ValueTransformPair>* seen_pairs);
 
+// Identity memo for one structured-clone pre-pass or restore walk. Maps each
+// object already visited to its result, so a cycle resolves to the copy in
+// progress and an object reached twice keeps one identity, as the engine clone
+// that runs between the two walks expects. Lookups go through a JS Map for
+// O(1) identity comparison; a linear list backs it if Map is unavailable.
+class StructuredCloneMemo {
+ public:
+  explicit StructuredCloneMemo(napi_env env) : env_(env) {}
+  StructuredCloneMemo(const StructuredCloneMemo&) = delete;
+  StructuredCloneMemo& operator=(const StructuredCloneMemo&) = delete;
+
+  napi_value Find(napi_value key) {
+    if (key == nullptr) return nullptr;
+    if (EnsureMap()) {
+      napi_value argv[1] = {key};
+      napi_value out = nullptr;
+      if (napi_call_function(env_, map_, get_, 1, argv, &out) != napi_ok) {
+        ClearPendingException(env_);
+        return nullptr;
+      }
+      return IsUndefinedValue(env_, out) ? nullptr : out;
+    }
+    return FindTransformedValue(env_, key, fallback_pairs_);
+  }
+
+  bool Remember(napi_value key, napi_value value) {
+    if (key == nullptr || value == nullptr) return true;
+    if (EnsureMap()) {
+      napi_value argv[2] = {key, value};
+      napi_value ignored = nullptr;
+      if (napi_call_function(env_, map_, set_, 2, argv, &ignored) != napi_ok) {
+        ClearPendingException(env_);
+        return false;
+      }
+      return true;
+    }
+    fallback_pairs_.push_back({key, value});
+    return true;
+  }
+
+ private:
+  bool EnsureMap() {
+    if (map_ != nullptr) return true;
+    if (map_unavailable_) return false;
+    napi_value ctor = GetNamed(env_, GetGlobal(env_), "Map");
+    napi_value prototype = IsFunction(env_, ctor) ? GetNamed(env_, ctor, "prototype") : nullptr;
+    napi_value get = prototype != nullptr ? GetNamed(env_, prototype, "get") : nullptr;
+    napi_value set = prototype != nullptr ? GetNamed(env_, prototype, "set") : nullptr;
+    napi_value map = nullptr;
+    if (!IsFunction(env_, get) || !IsFunction(env_, set) ||
+        napi_new_instance(env_, ctor, 0, nullptr, &map) != napi_ok || map == nullptr) {
+      ClearPendingException(env_);
+      map_unavailable_ = true;
+      return false;
+    }
+    map_ = map;
+    get_ = get;
+    set_ = set;
+    return true;
+  }
+
+  napi_env env_ = nullptr;
+  napi_value map_ = nullptr;
+  napi_value get_ = nullptr;
+  napi_value set_ = nullptr;
+  bool map_unavailable_ = false;
+  std::vector<ValueTransformPair> fallback_pairs_;
+};
+
+napi_value PrepareTransferableDataForStructuredClone(napi_env env,
+                                                     napi_value value,
+                                                     bool allow_host_object_transfer,
+                                                     StructuredCloneMemo* memo);
+
 napi_value CloneArrayEntriesForStructuredClone(napi_env env,
                                                napi_value array,
-                                               bool allow_host_object_transfer) {
+                                               bool allow_host_object_transfer,
+                                               StructuredCloneMemo* memo) {
   uint32_t length = 0;
   if (napi_get_array_length(env, array, &length) != napi_ok) return nullptr;
 
   napi_value out = nullptr;
   if (napi_create_array_with_length(env, length, &out) != napi_ok || out == nullptr) return nullptr;
+  // Record the copy before visiting entries so a cycle back to this array
+  // resolves to it instead of recursing forever.
+  if (!memo->Remember(array, out)) return nullptr;
 
   for (uint32_t i = 0; i < length; ++i) {
     napi_value item = nullptr;
     if (napi_get_element(env, array, i, &item) != napi_ok) return nullptr;
-    napi_value cloned = PrepareTransferableDataForStructuredClone(env, item, allow_host_object_transfer);
+    napi_value cloned = PrepareTransferableDataForStructuredClone(env, item, allow_host_object_transfer, memo);
     if (cloned == nullptr) return nullptr;
     if (napi_set_element(env, out, i, cloned) != napi_ok) return nullptr;
   }
@@ -1063,7 +1141,8 @@ napi_value CloneArrayEntriesForStructuredClone(napi_env env,
 
 napi_value CloneObjectPropertiesForStructuredClone(napi_env env,
                                                    napi_value object,
-                                                   bool allow_host_object_transfer) {
+                                                   bool allow_host_object_transfer,
+                                                   StructuredCloneMemo* memo) {
   napi_value keys = nullptr;
   if (napi_get_property_names(env, object, &keys) != napi_ok || keys == nullptr) return nullptr;
 
@@ -1072,13 +1151,15 @@ napi_value CloneObjectPropertiesForStructuredClone(napi_env env,
 
   napi_value out = nullptr;
   if (napi_create_object(env, &out) != napi_ok || out == nullptr) return nullptr;
+  // Record the copy before visiting properties; see the array case above.
+  if (!memo->Remember(object, out)) return nullptr;
 
   for (uint32_t i = 0; i < length; ++i) {
     napi_value key = nullptr;
     if (napi_get_element(env, keys, i, &key) != napi_ok || key == nullptr) return nullptr;
     napi_value item = nullptr;
     if (napi_get_property(env, object, key, &item) != napi_ok) return nullptr;
-    napi_value cloned = PrepareTransferableDataForStructuredClone(env, item, allow_host_object_transfer);
+    napi_value cloned = PrepareTransferableDataForStructuredClone(env, item, allow_host_object_transfer, memo);
     if (cloned == nullptr) return nullptr;
     if (napi_set_property(env, out, key, cloned) != napi_ok) return nullptr;
   }
@@ -1086,12 +1167,14 @@ napi_value CloneObjectPropertiesForStructuredClone(napi_env env,
   return out;
 }
 
-napi_value PrepareTransferableDataForStructuredClone(napi_env env,
-                                                     napi_value value,
-                                                     bool allow_host_object_transfer) {
-  if (value == nullptr || IsNullOrUndefinedValue(env, value) || IsStructuredClonePassThroughValue(env, value)) {
-    return value;
-  }
+napi_value CloneObjectPropertiesForStructuredClone(napi_env env,
+                                                   napi_value object,
+                                                   bool allow_host_object_transfer) {
+  StructuredCloneMemo memo(env);
+  return CloneObjectPropertiesForStructuredClone(env, object, allow_host_object_transfer, &memo);
+}
+
+napi_value CreateHostObjectCloneMarker(napi_env env, napi_value value, bool allow_host_object_transfer) {
   if (IsCloneableTransferableValue(env, value)) {
     return CreateJSTransferableCloneMarker(env, value);
   }
@@ -1110,16 +1193,47 @@ napi_value PrepareTransferableDataForStructuredClone(napi_env env,
   if (IsCryptoKeyObjectValue(env, value)) {
     return CreateCryptoKeyObjectCloneMarker(env, value);
   }
-  if (!IsObjectLike(env, value)) return value;
+  return value;
+}
+
+napi_value PrepareTransferableDataForStructuredClone(napi_env env,
+                                                     napi_value value,
+                                                     bool allow_host_object_transfer,
+                                                     StructuredCloneMemo* memo) {
+  if (value == nullptr || IsNullOrUndefinedValue(env, value) || IsStructuredClonePassThroughValue(env, value)) {
+    return value;
+  }
+
+  // Everything past the pass-through check is object-like.
+  napi_value seen = memo->Find(value);
+  if (seen != nullptr) return seen;
+
+  napi_value marker = CreateHostObjectCloneMarker(env, value, allow_host_object_transfer);
+  if (marker == nullptr) return nullptr;
+  bool same = false;
+  if (napi_strict_equals(env, marker, value, &same) != napi_ok) return nullptr;
+  if (!same) {
+    // One host object reached twice becomes one marker, so the engine clone
+    // keeps it shared and the restore walk rebuilds a single host object.
+    if (!memo->Remember(value, marker)) return nullptr;
+    return marker;
+  }
 
   bool is_array = false;
   if (napi_is_array(env, value, &is_array) == napi_ok && is_array) {
-    return CloneArrayEntriesForStructuredClone(env, value, allow_host_object_transfer);
+    return CloneArrayEntriesForStructuredClone(env, value, allow_host_object_transfer, memo);
   }
   if (!IsPlainObjectContainer(env, value)) {
     return value;
   }
-  return CloneObjectPropertiesForStructuredClone(env, value, allow_host_object_transfer);
+  return CloneObjectPropertiesForStructuredClone(env, value, allow_host_object_transfer, memo);
+}
+
+napi_value PrepareTransferableDataForStructuredClone(napi_env env,
+                                                     napi_value value,
+                                                     bool allow_host_object_transfer) {
+  StructuredCloneMemo memo(env);
+  return PrepareTransferableDataForStructuredClone(env, value, allow_host_object_transfer, &memo);
 }
 
 napi_value CreateBlobHandleFromCloneData(napi_env env, napi_value blob_data) {
@@ -1238,11 +1352,7 @@ napi_value CreateCryptoKeyObjectFromCloneData(napi_env env, napi_value data) {
   return EdgeCryptoCreateKeyObjectFromCloneData(env, data);
 }
 
-napi_value RestoreTransferableDataAfterStructuredClone(napi_env env, napi_value value) {
-  if (value == nullptr || IsNullOrUndefinedValue(env, value) || IsStructuredClonePassThroughValue(env, value)) {
-    return value;
-  }
-
+napi_value RestoreHostObjectFromCloneMarker(napi_env env, napi_value value) {
   napi_value transferable_data = nullptr;
   napi_value deserialize_info = nullptr;
   if (IsJSTransferableCloneMarker(env, value, &transferable_data, &deserialize_info)) {
@@ -1276,22 +1386,48 @@ napi_value RestoreTransferableDataAfterStructuredClone(napi_env env, napi_value 
     return CreateCryptoKeyObjectFromCloneData(env, key_object_data);
   }
 
-  if (!IsObjectLike(env, value)) return value;
+  return value;
+}
+
+napi_value RestoreTransferableDataAfterStructuredClone(napi_env env,
+                                                       napi_value value,
+                                                       StructuredCloneMemo* memo) {
+  if (value == nullptr || IsNullOrUndefinedValue(env, value) || IsStructuredClonePassThroughValue(env, value)) {
+    return value;
+  }
+
+  // Everything past the pass-through check is object-like. The engine clone
+  // preserves cycles and shared references, so this walk can meet the same
+  // container or marker more than once.
+  napi_value seen = memo->Find(value);
+  if (seen != nullptr) return seen;
+
+  napi_value restored_host = RestoreHostObjectFromCloneMarker(env, value);
+  if (restored_host == nullptr) return nullptr;
+  bool same = false;
+  if (napi_strict_equals(env, restored_host, value, &same) != napi_ok) return nullptr;
+  if (!same) {
+    if (!memo->Remember(value, restored_host)) return nullptr;
+    return restored_host;
+  }
 
   bool is_array = false;
   if (napi_is_array(env, value, &is_array) == napi_ok && is_array) {
+    // Containers are restored in place; record them before visiting children.
+    if (!memo->Remember(value, value)) return nullptr;
     uint32_t length = 0;
     if (napi_get_array_length(env, value, &length) != napi_ok) return nullptr;
     for (uint32_t i = 0; i < length; ++i) {
       napi_value item = nullptr;
       if (napi_get_element(env, value, i, &item) != napi_ok) return nullptr;
-      napi_value restored = RestoreTransferableDataAfterStructuredClone(env, item);
+      napi_value restored = RestoreTransferableDataAfterStructuredClone(env, item, memo);
       if (restored == nullptr || napi_set_element(env, value, i, restored) != napi_ok) return nullptr;
     }
     return value;
   }
 
   if (!IsPlainObjectContainer(env, value)) return value;
+  if (!memo->Remember(value, value)) return nullptr;
 
   napi_value keys = nullptr;
   if (napi_get_property_names(env, value, &keys) != napi_ok || keys == nullptr) return nullptr;
@@ -1303,10 +1439,15 @@ napi_value RestoreTransferableDataAfterStructuredClone(napi_env env, napi_value 
     if (napi_get_element(env, keys, i, &key) != napi_ok || key == nullptr) return nullptr;
     napi_value item = nullptr;
     if (napi_get_property(env, value, key, &item) != napi_ok) return nullptr;
-    napi_value restored = RestoreTransferableDataAfterStructuredClone(env, item);
+    napi_value restored = RestoreTransferableDataAfterStructuredClone(env, item, memo);
     if (restored == nullptr || napi_set_property(env, value, key, restored) != napi_ok) return nullptr;
   }
   return value;
+}
+
+napi_value RestoreTransferableDataAfterStructuredClone(napi_env env, napi_value value) {
+  StructuredCloneMemo memo(env);
+  return RestoreTransferableDataAfterStructuredClone(env, value, &memo);
 }
 
 napi_value DeserializeJSTransferableCloneMarker(napi_env env, napi_value data, napi_value deserialize_info) {
