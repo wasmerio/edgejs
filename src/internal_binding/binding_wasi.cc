@@ -1,6 +1,7 @@
 #include "internal_binding/binding_initializers.h"
 
 #include "internal_binding/helpers.h"
+#include "edge_buffer_lease.h"
 
 #include <algorithm>
 #include <array>
@@ -20,39 +21,38 @@
 namespace internal_binding {
 namespace {
 
+// The guest's memory.buffer. Each access leases just its byte range, so it
+// works whether or not the engine can address the bytes (with QuickJS in a
+// WASIX guest, a shared memory's bytes live in the host).
 struct WasmMemory {
   napi_env env = nullptr;
   napi_value buffer = nullptr;
-  char *data = nullptr;
   size_t size = 0;
-  bool host_backed = false;
 
   bool Read(size_t offset, void *destination, size_t length) const {
     if (!uvwasi_serdes_check_bounds(offset, size, length))
       return false;
-#if defined(EDGE_NAPI_QUICKJS)
-    if (host_backed) {
-      return unofficial_napi_read_host_arraybuffer(
-                 env, buffer, offset, destination, length) == napi_ok;
-    }
-#endif
-    if (length != 0)
-      std::memcpy(destination, data + offset, length);
-    return true;
+    if (length == 0)
+      return true;
+    EdgeBufferLease lease;
+    if (!lease.Acquire(env, buffer, offset, length,
+                       unofficial_napi_buffer_access_read))
+      return false;
+    std::memcpy(destination, lease.data(), length);
+    return lease.Release(false);
   }
 
   bool Write(size_t offset, const void *source, size_t length) const {
     if (!uvwasi_serdes_check_bounds(offset, size, length))
       return false;
-#if defined(EDGE_NAPI_QUICKJS)
-    if (host_backed) {
-      return unofficial_napi_write_host_arraybuffer(
-                 env, buffer, offset, source, length) == napi_ok;
-    }
-#endif
-    if (length != 0)
-      std::memcpy(data + offset, source, length);
-    return true;
+    if (length == 0)
+      return true;
+    EdgeBufferLease lease;
+    if (!lease.Acquire(env, buffer, offset, length,
+                       unofficial_napi_buffer_access_write))
+      return false;
+    std::memcpy(lease.data(), source, length);
+    return lease.Release(true);
   }
 };
 
@@ -347,18 +347,9 @@ public:
       ThrowWasiNotStarted(env);
       return false;
     }
-    out->data = static_cast<char *>(data);
     out->size = size;
     out->env = env;
     out->buffer = buffer;
-#if defined(EDGE_NAPI_QUICKJS)
-    // Only the QuickJS provider has host-backed buffers (a WASIX guest's view
-    // of a shared WebAssembly.Memory that lives in the host engine).
-    if (unofficial_napi_is_host_arraybuffer(env, buffer, &out->host_backed) !=
-        napi_ok) {
-      return false;
-    }
-#endif
     return true;
   }
 

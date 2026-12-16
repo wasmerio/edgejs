@@ -75,9 +75,6 @@
 #include "internal_binding/binding_initializers.h"
 #include "internal_binding/binding_module_wrap.h"
 
-#if defined(EDGE_NAPI_QUICKJS) && defined(EDGE_QUICKJS_WEBASSEMBLY)
-#include "webassembly/edge_wasm.h"
-#endif
 
 namespace {
 
@@ -3085,14 +3082,6 @@ int RunScriptWithGlobals(napi_env env,
       get_linked_binding != nullptr) {
     define_hidden_global("getLinkedBinding", get_linked_binding);
   }
-#if defined(EDGE_NAPI_QUICKJS) && defined(EDGE_QUICKJS_WEBASSEMBLY)
-  if (!EdgeInstallQuickJsWebAssembly(env, error_out)) {
-    if (error_out != nullptr && error_out->empty()) {
-      *error_out = "Failed to install QuickJS WebAssembly";
-    }
-    return 1;
-  }
-#endif
   // Builds that read builtin sources from the filesystem need the lib mount;
   // report a missing one clearly instead of failing inside a bootstrapper.
   if (!builtin_catalog::VerifyBuiltinSources(error_out)) {
