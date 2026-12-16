@@ -11,6 +11,12 @@ Review on wasmerio/napi#208: Edge.js should not need new N-API methods.
 V8 owns `WebAssembly` itself, so the QuickJS side should work the same way.
 Move WebAssembly into NAPI, in a form that is not tied to QuickJS.
 
+Follow-up (same day): napi `main` gained an optional Temporal extension
+(`extensions/temporal`, `include/napi_temporal.h`), which a host enables with
+`#include "napi_temporal.h"` and `napi_temporal_install(env)`. The user asked
+to rebase #208 (napi `main` was merged into `next` first, as `cac00f3c7`) and
+to make WebAssembly an extension enabled the same way.
+
 ## Why #208 had new methods
 
 `src/webassembly/edge_wasm.cc` gave QuickJS builds of Edge a `WebAssembly`
@@ -27,19 +33,24 @@ buffers through dedicated calls.
 
 ## Design
 
-1. `napi/lib/src/webassembly/`: the WebAssembly JS API over the Wasmer C API,
-   written against N-API only. Any engine without WebAssembly builds it with
-   `NAPI_WEBASSEMBLY=ON`.
-2. `napi_webassembly_engine.h`: the few things N-API cannot express, which
-   each engine implements internally:
+1. `napi/extensions/webassembly/`: the WebAssembly JS API over the Wasmer C
+   API, written against N-API, built as its own archive (`napi_webassembly`)
+   with `NAPI_BUILD_WEBASSEMBLY=ON` and `NAPI_WEBASSEMBLY_C_API_TARGET`. The
+   public header `include/napi_webassembly.h` has `napi_webassembly_install`
+   and `napi_webassembly_create`, like Temporal's. Install leaves a realm
+   with a defined `WebAssembly` (V8's) untouched.
+2. `lib/src/napi_webassembly_engine.h` (internal): the few things N-API
+   cannot express, which each provider implements (V8 defines them to
+   fail):
    - a SharedArrayBuffer over engine storage, directly addressable or reached
      through read/write/atomic/wait/notify callbacks, released once no view
      in any env holds it;
    - per-env state that the env destroys at teardown;
-   - for message serialization, the engine calls the module's
-     `serialize_object` / `deserialize_object` for objects it cannot clone.
-3. QuickJS implements the engine interface and installs `WebAssembly` in every
-   env it creates. QuickJS's serializer has no delegate like V8's
+   - for message serialization, the extension hands the provider
+     `message_hooks` with its state, so the provider never calls the
+     extension directly and links without it.
+3. QuickJS implements the engine interface. The host installs `WebAssembly`
+   in each env. QuickJS's serializer has no delegate like V8's
    ValueSerializer, so napi carries a `Module` or `Memory` in a message by
    walking it around the serializer (see "Messages" below). The fork is not
    changed for this.
@@ -47,9 +58,11 @@ buffers through dedicated calls.
    leased range in and out when the engine cannot address the bytes.
    `node:wasi` uses leases, so it needs nothing engine-specific.
 5. Edge drops `src/webassembly/`, its clone markers and the host-buffer
-   calls. It only sets `NAPI_WEBASSEMBLY` and passes the Wasmer C API target.
+   calls. It builds the extension over its Wasmer C API target and calls
+   `napi_webassembly_install(env)` where it used to install its own.
 
-No public declaration is added to `unofficial_napi.h`; #208's six functions are removed.
+Nothing is added to `unofficial_napi.h`; #208's six functions are removed.
+The only new public header is the extension's.
 
 ## What changed
 
@@ -92,24 +105,28 @@ a shared Memory (`has_serializable_objects`).
 
 | File | Role |
 | --- | --- |
-| `lib/src/webassembly/napi_webassembly.{h,cc}` | The WebAssembly JS API (ported from Edge's `edge_wasm.cc`). Per-env state through the engine; objects tagged with `napi_type_tag_object` so a foreign wrapped object is never read as ours; `serialize_object` / `deserialize_object` for messages. |
+| `extensions/webassembly/src/napi_webassembly.cc`, `extensions/webassembly/CMakeLists.txt`, `extensions/CMakeLists.txt` | The extension (ported from Edge's `edge_wasm.cc`): one namespace per env, made on first use; objects tagged with `napi_type_tag_object` so a foreign wrapped object is never read as ours; message hooks. `NAPI_BUILD_WEBASSEMBLY` (off by default) and `NAPI_WEBASSEMBLY_C_API_TARGET`. |
+| `include/napi_webassembly.h` | `napi_webassembly_create`, `napi_webassembly_install`. |
+| `lib/src/napi_webassembly_engine.h` | The internal provider interface: shared and remote SharedArrayBuffers, state, `message_hooks`. V8 stubs in `v8/src/js_native_api_v8.cc`. |
 | `lib/src/napi_engine_buffer.h`, `lib/src/napi_buffer_lease.cc` | The lease copies a range in and out when the engine says the buffer is remote. V8 answers "never remote" (`v8/src/js_native_api_v8.cc`). |
 | `quickjs/src/internal/napi_webassembly_engine.cc` | QuickJS's engine functions and remote-buffer answers. |
 | `quickjs/src/internal/napi_webassembly_message.{h,cc}` | The message walk (see "Messages"). The envelope holds the carriers until the payload holds their buffers. Without that, a carrier SharedArrayBuffer was freed during the write, and its shared handle was finalized before the message took it (the first symptom was a worker that never got its message). |
-| `quickjs/src/internal/napi_env.{h,cc}` | `set_webassembly_state`: destroyed by a cleanup hook, before the release finalizes what is alive. |
-| `quickjs/src/internal/napi_serdes.cc`, `quickjs/src/unofficial_napi.cc` | Messages are wrapped and unwrapped by the message walk. `unofficial_napi_structured_clone` now goes through the same serializer, so it keeps SharedArrayBuffers alive between write and read too. `CreateEnvOnAgent` installs `WebAssembly`. |
-| `quickjs/CMakeLists.txt` | `NAPI_WEBASSEMBLY_C_API_TARGET`: empty (default) for none. |
+| `quickjs/src/internal/napi_env.{h,cc}` | `set_webassembly_state`: destroyed by a cleanup hook, before the release finalizes what is alive; keeps the message hooks. |
+| `quickjs/src/internal/napi_serdes.cc`, `quickjs/src/unofficial_napi.cc` | Messages are wrapped and unwrapped by the message walk. `unofficial_napi_structured_clone` now goes through the same serializer, so it keeps SharedArrayBuffers alive between write and read too. The provider no longer installs anything itself. |
 | `include/unofficial_napi.h` | Back to `next`: #208's six SharedArrayBuffer and host-buffer functions and five callback types are gone. |
-| `docs/webassembly.md` | The design for napi readers. |
+| `docs/webassembly.md` | Enabling the extension and its design, in the shape of `docs/temporal.md`. |
+| `tests/src/c_headers_check.c` | Includes `napi_webassembly.h`. |
 
 ### Edge (wasmerio/edgejs#197)
 
-- Deleted `src/webassembly/edge_wasm.{h,cc}`, its install in `edge_runtime.cc`,
-  the clone markers in `binding_messaging.cc` and the env slot
+- Deleted `src/webassembly/edge_wasm.{h,cc}`, the clone markers in
+  `binding_messaging.cc` and the env slot
   `kEdgeEnvironmentSlotQuickJsWebAssemblyState`.
-- `CMakeLists.txt` passes `edge_quickjs_wasmer_c_api` as
-  `NAPI_WEBASSEMBLY_C_API_TARGET`. `cmake/EdgeWasmer.cmake` still resolves
-  the Wasmer C API.
+- `src/edge_runtime.cc` calls `napi_webassembly_install(env)` where it used
+  to install its own copy (QuickJS builds with WebAssembly only).
+- `CMakeLists.txt` adds `napi/extensions/webassembly` over
+  `edge_quickjs_wasmer_c_api` and links `napi_webassembly` before
+  `napi_quickjs`. `cmake/EdgeWasmer.cmake` still resolves the Wasmer C API.
 - `binding_wasi.cc` leases each guest-memory range (`EdgeBufferLease`) instead
   of calling the host-buffer methods.
 
@@ -121,8 +138,9 @@ WASIX (`quickjs-wasm/build.sh`, runner `napi_wasmer` on wasmer-next 546c40f0):
 | --- | --- |
 | `wa.mjs`: validate, instantiate, `node:wasi` fd_write, shared Memory + wasm atomics, Module and Memory to a worker, `Atomics.wait`/`notify` across threads | pass |
 | `wc.mjs`: `structuredClone` of Module and shared Memory, MessagePort | pass |
+| `globalThis.WebAssembly` after `napi_webassembly_install` | non-enumerable, `[object WebAssembly]` |
 | `wd.mjs`: Module and Memory nested in arrays and objects, as a Map key and value, in a Set, as the root; one Module twice reads back as one object; the original message is untouched; a MessagePort message | pass |
-| `vinext build` | exit 0, 70-76 s |
+| `vinext build` | exit 0, 70-76 s (165 s on the extension build, with napi's suite building at the same time) |
 | `vinext start`, fetched in the guest: `/`, `/api/hello` | 200, 200 |
 | Exit probes x1, x2, x3, x4, x6, x7, rd2 | 3, 4, 5, 5, 7, 5, 0 (unchanged) |
 
@@ -131,8 +149,8 @@ Native and the QuickJS fork:
 | Check | Result |
 | --- | --- |
 | QuickJS fork `api-test --lazy-data-properties`, `--is-executing-js` | pass |
-| napi `make test-napi-quickjs` (WebAssembly off) | 347/347 |
-| napi cargo CI set (`--lib` and 15 test targets) | all ok |
+| napi `make test-napi-quickjs` (WebAssembly off) | 347/347; after the rebase, with `NAPI_BUILD_TEMPORAL=ON`, 357/357 |
+| napi cargo CI set (`--lib` and 15 test targets) | all ok before the extension move. After it, only `cargo check --lib` (which compiles the V8 provider with the stubs) passed: the disk had too little room for the V8 test binaries. |
 | Native QuickJS Edge (WebAssembly off) CTest | 10/10 |
 | Node `test-worker-*` with native QuickJS Edge | 110 pass. `test-worker-dns-terminate-during-query` and `test-worker-http2-stream-terminate` are flaky: each passed 5/5 on a rerun. |
 
