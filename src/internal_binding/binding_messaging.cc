@@ -3484,6 +3484,10 @@ void EnqueueMessagePayloadToPort(
 }
 
 void BeginClosePort(napi_env env, MessagePortWrap* wrap, bool notify_peer);
+void DisentanglePeer(napi_env env,
+                     const EdgeMessagePortDataPtr& data,
+                     MessagePortWrap* wrap,
+                     bool enqueue_close);
 void DisentanglePeer(napi_env env, MessagePortWrap* wrap, bool enqueue_close);
 void OnMessagePortClosed(uv_handle_t* handle);
 void EmitMessageToPort(napi_env env,
@@ -3525,6 +3529,19 @@ void ProcessQueuedMessages(MessagePortWrap* wrap, bool force, size_t processing_
       wrap->closing_has_ref = false;
       BeginClosePort(wrap->handle_wrap.env, wrap, false);
       break;
+    }
+
+    // Like Node's MessagePort::OnMessage(): a stopping worker drains its queue
+    // without calling into JavaScript. The handler that terminate() interrupted
+    // has returned by now, and nothing would stop the next one. Ports in a
+    // dropped message are closed, so that their peers do not wait forever.
+    if (!EdgeWorkerEnvOwnsProcessState(wrap->handle_wrap.env) &&
+        EdgeWorkerEnvStopRequested(wrap->handle_wrap.env)) {
+      for (const auto& entry : next.transferred_ports) {
+        DisentanglePeer(wrap->handle_wrap.env, entry.data, nullptr, true);
+      }
+      DeleteTransferredPortRefs(wrap->handle_wrap.env, &next.transferred_ports);
+      continue;
     }
 
     napi_value self = EdgeHandleWrapGetRefValue(wrap->handle_wrap.env, wrap->handle_wrap.wrapper_ref);
@@ -3622,15 +3639,17 @@ void OnMessagePortAsync(uv_async_t* handle) {
   ProcessQueuedMessages(wrap, false, processing_limit);
 }
 
-void DisentanglePeer(napi_env env, MessagePortWrap* wrap, bool enqueue_close) {
-  if (wrap == nullptr) return;
-  RemoveFromBroadcastChannelGroup(wrap->data);
+void DisentanglePeer(napi_env env,
+                     const EdgeMessagePortDataPtr& data,
+                     MessagePortWrap* wrap,
+                     bool enqueue_close) {
+  RemoveFromBroadcastChannelGroup(data);
   EdgeMessagePortDataPtr peer;
-  if (wrap->data) {
-    std::lock_guard<std::mutex> lock(wrap->data->mutex);
-    peer = wrap->data->sibling.lock();
-    wrap->data->sibling.reset();
-    wrap->data->closed = true;
+  if (data) {
+    std::lock_guard<std::mutex> lock(data->mutex);
+    peer = data->sibling.lock();
+    data->sibling.reset();
+    data->closed = true;
   }
   if (peer) {
     {
@@ -3641,6 +3660,11 @@ void DisentanglePeer(napi_env env, MessagePortWrap* wrap, bool enqueue_close) {
       EnqueueMessageToPort(env, peer, nullptr, true, wrap);
     }
   }
+}
+
+void DisentanglePeer(napi_env env, MessagePortWrap* wrap, bool enqueue_close) {
+  if (wrap == nullptr) return;
+  DisentanglePeer(env, wrap->data, wrap, enqueue_close);
 }
 
 void BeginClosePort(napi_env env, MessagePortWrap* wrap, bool notify_peer) {
