@@ -149,6 +149,11 @@ if(TARGET edge AND NOT CMAKE_CROSSCOMPILING)
   )
   set_tests_properties(edge.messageport_stopped_port_idle PROPERTIES TIMEOUT 60)
   add_test(
+    NAME edge.worker_terminate_queued_messages
+    COMMAND $<TARGET_FILE:edge> "${EDGE_ROOT}/tests/js/worker-terminate-queued-messages.js"
+  )
+  set_tests_properties(edge.worker_terminate_queued_messages PROPERTIES TIMEOUT 60)
+  add_test(
     NAME edge.structured_clone_cycles_identity
     COMMAND $<TARGET_FILE:edge> "${EDGE_ROOT}/tests/js/structured-clone-cycles-identity.js"
   )
