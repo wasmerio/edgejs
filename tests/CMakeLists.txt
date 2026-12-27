@@ -163,6 +163,11 @@ if(TARGET edge AND NOT CMAKE_CROSSCOMPILING)
     COMMAND $<TARGET_FILE:edge> "${EDGE_ROOT}/tests/js/esm-json-import-attributes.mjs"
   )
   set_tests_properties(edge.esm_json_import_attributes PROPERTIES TIMEOUT 60)
+  add_test(
+    NAME edge.fs_numeric_flags_rdonly
+    COMMAND $<TARGET_FILE:edge> "${EDGE_ROOT}/tests/js/fs-numeric-flags-rdonly.js"
+  )
+  set_tests_properties(edge.fs_numeric_flags_rdonly PROPERTIES TIMEOUT 60)
 
   # A Node-API addon for the JS tests, linked against the edge binary's
   # exported Node-API (Edge's node_api.h).
